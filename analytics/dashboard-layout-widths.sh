@@ -4,6 +4,9 @@
 # table (at least half) and a pie (at least a quarter). Then PATCHes layouts
 # that break the widths (400, nothing stored) and one that keeps them (200).
 # Sending the stored layout back changes nothing and keeps the version.
+# Last, adds tiles: each is 6 wide, or its type's smallest width when wider,
+# and takes the empty last column of the last section when it fits there,
+# else a section of its own at the end beside space (analytics.backend#320).
 #
 #   ./dashboard-layout-widths.sh
 #   BASE=https://corpo-dev.local/analytics/server TOKEN=<raw JWT> ./dashboard-layout-widths.sh
@@ -45,11 +48,16 @@ tile() {
 # Tiles in one row are joined with "+", rows down a column with "/"; a width
 # after a tile's name is the one sent or stored, none means left out.
 sketch() {
-  jq -r --arg cards "$CARDS" --arg table "$TABLE" --arg pie "$PIE" '
-    def name: if . == $cards then "cards" elif . == $table then "table" elif . == $pie then "pie" else . end;
+  jq -r --argjson names "$NAMES" '
+    def name: $names[.] // .;
     def placed: (.tile | name) + (if .width == null then "" else " \(.width)" end);
     def column: "\(.width): " + (if (.rows | length) == 0 then "(empty)" else [.rows[] | map(placed) | join(" + ")] | join(" / ") end);
     .[] | "    | " + ([.columns[] | column] | join(" | ")) + " |"'
+}
+
+# Remembers a tile id under a short name, for the sketch.
+name_tile() {
+  NAMES="$(jq -c --arg id "$1" --arg name "$2" '. + { ($id): $name }' <<<"$NAMES")"
 }
 
 # Sends one layout from the version the dashboard is at. Prints the layout
@@ -66,6 +74,30 @@ patch_layout() {
   sed -n '1s/^/    /p; s/^ETag/    ETag/p' <<<"$answer"
   body="$(sed '1,/^\r\{0,1\}$/d' <<<"$answer")"
   if jq -e '.layout' <<<"$body" >/dev/null 2>&1; then
+    LAST="$body"
+    echo "    stored layout:"
+    jq '.layout' <<<"$body" | sketch
+  else
+    jq -r '"    detail: \(.detail // "(none)")"' <<<"$body" 2>/dev/null || echo "    $body"
+  fi
+}
+
+# Adds one tile from the version the dashboard is at. Prints the layout before,
+# then the status, the ETag and the stored layout with the new tile.
+add_tile() {
+  local version="$1" type="$2" title="$3" short="$4" answer body
+  echo "  layout before"
+  jq '.layout' <<<"$LAST" | sketch
+  echo "  sent, If-Match: \"$version\""
+  tile "$type" "$title" | jq . | sed 's/^/    /'
+  answer="$(tile "$type" "$title" | http --print=hb --pretty=none POST "$DASHBOARDS/$ID/tiles" "$AUTH" \
+    "If-Match: \"$version\"" || true)"
+  echo "  answered"
+  sed -n '1s/^/    /p; s/^ETag/    ETag/p' <<<"$answer"
+  body="$(sed '1,/^\r\{0,1\}$/d' <<<"$answer")"
+  if jq -e '.layout' <<<"$body" >/dev/null 2>&1; then
+    LAST="$body"
+    name_tile "$(jq -r '.tiles[-1].id' <<<"$body")" "$short"
     echo "    stored layout:"
     jq '.layout' <<<"$body" | sketch
   else
@@ -84,6 +116,10 @@ ID="$(jq -r '.id' <<<"$CREATED")"
 CARDS="$(jq -r '.tiles[0].id' <<<"$CREATED")"
 TABLE="$(jq -r '.tiles[1].id' <<<"$CREATED")"
 PIE="$(jq -r '.tiles[2].id' <<<"$CREATED")"
+NAMES='{}'
+name_tile "$CARDS" cards
+name_tile "$TABLE" table
+name_tile "$PIE" pie
 setting dashboard "$ID"
 setting cards "$CARDS"
 setting table "$TABLE"
@@ -126,6 +162,18 @@ patch_layout 2 "[
   { \"columns\": [
     { \"width\": 3, \"rows\": [ [ { \"tile\": \"$PIE\" } ] ] },
     { \"width\": 9, \"rows\": [] } ] } ]"
+
+step "add a bar chart: the last column is empty and 9 wide, it takes 6 of it and 3 stay empty (expect 201, ETag \"4\")"
+add_tile 3 kpiPerOrganisationBarChart "Operating cost against target" bar
+
+step "add a second pie: the empty 3 is too narrow for 6, a section of its own beside an empty 6 (expect 201, ETag \"5\")"
+add_tile 4 kpiPerOrganisationPieChart "Share of operating cost, again" pie2
+
+step "add a second table: it takes the empty 6 beside the second pie (expect 201, ETag \"6\")"
+add_tile 5 kpiPerOrganisationTable "Operating cost by organisation, again" table2
+
+step "add a second cards tile: it takes 12, a section of its own (expect 201, ETag \"7\")"
+add_tile 6 kpiPerOrganisationCards "Operating cost across organisations, again" cards2
 
 echo
 echo "Dashboard left in place: $DASHBOARDS/$ID"
